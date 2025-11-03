@@ -1,3 +1,4 @@
+//go:build darwin && go1.10
 // +build darwin,go1.10
 
 package fsevents
@@ -5,6 +6,7 @@ package fsevents
 /*
 #cgo LDFLAGS: -framework CoreServices
 #include <CoreServices/CoreServices.h>
+#include <dispatch/dispatch.h>
 #include <sys/stat.h>
 
 static CFArrayRef ArrayCreateMutable(int len) {
@@ -21,6 +23,10 @@ static FSEventStreamRef EventStreamCreateRelativeToDevice(FSEventStreamContext *
 static FSEventStreamRef EventStreamCreate(FSEventStreamContext * context, uintptr_t info, CFArrayRef paths, FSEventStreamEventId since, CFTimeInterval latency, FSEventStreamCreateFlags flags) {
 	context->info = (void*) info;
 	return FSEventStreamCreate(NULL, (FSEventStreamCallback) fsevtCallbackMutagen, context, paths, since, latency, flags);
+}
+
+static void DispatchQueueRelease(dispatch_queue_t queue) {
+	dispatch_release(queue);
 }
 */
 import "C"
@@ -224,17 +230,13 @@ func (es *EventStream) start(paths []string, callbackInfo uintptr) {
 
 	es.stream = setupStream(paths, es.Flags, callbackInfo, since, es.Latency, es.Device)
 
-	started := make(chan struct{})
+	// Use dispatch queue instead of deprecated FSEventStreamScheduleWithRunLoop
+	// dispatch_queue_create with nil,nil creates a serial queue
+	queue := C.dispatch_queue_create(nil, nil)
+	es.rlref = CFRunLoopRef(unsafe.Pointer(queue)) // Store queue in rlref field
 
-	go func() {
-		runtime.LockOSThread()
-		es.rlref = CFRunLoopRef(C.CFRunLoopGetCurrent())
-		C.CFRetain(C.CFTypeRef(es.rlref))
-		C.FSEventStreamScheduleWithRunLoop(es.stream, C.CFRunLoopRef(es.rlref), C.kCFRunLoopDefaultMode)
-		C.FSEventStreamStart(es.stream)
-		close(started)
-		C.CFRunLoopRun()
-	}()
+	C.FSEventStreamSetDispatchQueue(C.FSEventStreamRef(es.stream), queue)
+	C.FSEventStreamStart(C.FSEventStreamRef(es.stream))
 
 	if !es.hasFinalizer {
 		// TODO: There is no guarantee this run before program exit
@@ -242,8 +244,6 @@ func (es *EventStream) start(paths []string, callbackInfo uintptr) {
 		runtime.SetFinalizer(es, finalizer)
 		es.hasFinalizer = true
 	}
-
-	<-started
 }
 
 func finalizer(es *EventStream) {
@@ -263,9 +263,12 @@ func flush(stream FSEventStreamRef, sync bool) {
 
 // stop requests fsevents stops streaming events
 func stop(stream FSEventStreamRef, rlref CFRunLoopRef) {
-	C.FSEventStreamStop(stream)
-	C.FSEventStreamInvalidate(stream)
-	C.FSEventStreamRelease(stream)
-	C.CFRunLoopStop(C.CFRunLoopRef(rlref))
-	C.CFRelease(C.CFTypeRef(rlref))
+	C.FSEventStreamStop(C.FSEventStreamRef(stream))
+	C.FSEventStreamInvalidate(C.FSEventStreamRef(stream))
+	C.FSEventStreamRelease(C.FSEventStreamRef(stream))
+	// rlref now holds a dispatch queue, release it
+	if rlref != 0 {
+		queue := (C.dispatch_queue_t)(unsafe.Pointer(rlref))
+		C.DispatchQueueRelease(queue)
+	}
 }

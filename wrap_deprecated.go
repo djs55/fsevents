@@ -1,3 +1,4 @@
+//go:build darwin && !go1.10
 // +build darwin,!go1.10
 
 package fsevents
@@ -5,22 +6,27 @@ package fsevents
 /*
 #cgo LDFLAGS: -framework CoreServices
 #include <CoreServices/CoreServices.h>
+#include <dispatch/dispatch.h>
 #include <sys/stat.h>
 
 static CFArrayRef ArrayCreateMutable(int len) {
 	return CFArrayCreateMutable(NULL, len, &kCFTypeArrayCallBacks);
 }
 
-extern void fsevtCallbackMutagen(FSEventStreamRef p0, uintptr_t info, size_t p1, char** p2, FSEventStreamEventFlags* p3, FSEventStreamEventId* p4);
+extern void fsevtCallbackContainerPlatform(FSEventStreamRef p0, uintptr_t info, size_t p1, char** p2, FSEventStreamEventFlags* p3, FSEventStreamEventId* p4);
 
 static FSEventStreamRef EventStreamCreateRelativeToDevice(FSEventStreamContext * context, uintptr_t info, dev_t dev, CFArrayRef paths, FSEventStreamEventId since, CFTimeInterval latency, FSEventStreamCreateFlags flags) {
 	context->info = (void*) info;
-	return FSEventStreamCreateRelativeToDevice(NULL, (FSEventStreamCallback) fsevtCallbackMutagen, context, dev, paths, since, latency, flags);
+	return FSEventStreamCreateRelativeToDevice(NULL, (FSEventStreamCallback) fsevtCallbackContainerPlatform, context, dev, paths, since, latency, flags);
 }
 
 static FSEventStreamRef EventStreamCreate(FSEventStreamContext * context, uintptr_t info, CFArrayRef paths, FSEventStreamEventId since, CFTimeInterval latency, FSEventStreamCreateFlags flags) {
 	context->info = (void*) info;
-	return FSEventStreamCreate(NULL, (FSEventStreamCallback) fsevtCallbackMutagen, context, paths, since, latency, flags);
+	return FSEventStreamCreate(NULL, (FSEventStreamCallback) fsevtCallbackContainerPlatform, context, paths, since, latency, flags);
+}
+
+static void DispatchQueueRelease(dispatch_queue_t queue) {
+	dispatch_release(queue);
 }
 */
 import "C"
@@ -36,12 +42,17 @@ import (
 
 // eventIDSinceNow is a sentinel to begin watching events "since now".
 // NOTE: Go 1.9.2 broke compatibility here, for 1.9.1 and earlier we did:
-//   uint64(C.kFSEventStreamEventIdSinceNow + (1 << 64))
+//
+//	uint64(C.kFSEventStreamEventIdSinceNow + (1 << 64))
+//
 // But 1.9.2+ complains about overflow and requires:
-//   uint64(C.kFSEventStreamEventIdSinceNow)
+//
+//	uint64(C.kFSEventStreamEventIdSinceNow)
+//
 // There does not seem to be an easy way to rectify, so hardcoding the value
 // here from FSEvents.h:
-//   kFSEventStreamEventIdSinceNow = 0xFFFFFFFFFFFFFFFFULL
+//
+//	kFSEventStreamEventIdSinceNow = 0xFFFFFFFFFFFFFFFFULL
 const eventIDSinceNow = uint64(0xFFFFFFFFFFFFFFFF)
 
 // LatestEventID returns the most recently generated event ID, system-wide.
@@ -52,8 +63,8 @@ func LatestEventID() uint64 {
 // arguments are released by C at the end of the callback. Ensure copies
 // are made if data is expected to persist beyond this function ending.
 //
-//export fsevtCallbackMutagen
-func fsevtCallbackMutagen(stream C.FSEventStreamRef, info uintptr, numEvents C.size_t, cpaths **C.char, cflags *C.FSEventStreamEventFlags, cids *C.FSEventStreamEventId) {
+//export fsevtCallbackContainerPlatform
+func fsevtCallbackContainerPlatform(stream C.FSEventStreamRef, info uintptr, numEvents C.size_t, cpaths **C.char, cflags *C.FSEventStreamEventFlags, cids *C.FSEventStreamEventId) {
 	l := int(numEvents)
 	events := make([]Event, l)
 
@@ -231,17 +242,13 @@ func (es *EventStream) start(paths []string, callbackInfo uintptr) {
 
 	es.stream = setupStream(paths, es.Flags, callbackInfo, since, es.Latency, es.Device)
 
-	started := make(chan struct{})
+	// Use dispatch queue instead of deprecated FSEventStreamScheduleWithRunLoop
+	// dispatch_queue_create with nil,nil creates a serial queue
+	queue := C.dispatch_queue_create(nil, nil)
+	es.rlref = CFRunLoopRef(unsafe.Pointer(queue)) // Store queue in rlref field
 
-	go func() {
-		runtime.LockOSThread()
-		es.rlref = CFRunLoopRef(C.CFRunLoopGetCurrent())
-		C.CFRetain(C.CFTypeRef(es.rlref))
-		C.FSEventStreamScheduleWithRunLoop(es.stream, es.rlref, C.kCFRunLoopDefaultMode)
-		C.FSEventStreamStart(es.stream)
-		close(started)
-		C.CFRunLoopRun()
-	}()
+	C.FSEventStreamSetDispatchQueue(es.stream, queue)
+	C.FSEventStreamStart(es.stream)
 
 	if !es.hasFinalizer {
 		// TODO: There is no guarantee this run before program exit
@@ -249,8 +256,6 @@ func (es *EventStream) start(paths []string, callbackInfo uintptr) {
 		runtime.SetFinalizer(es, finalizer)
 		es.hasFinalizer = true
 	}
-
-	<-started
 }
 
 func finalizer(es *EventStream) {
@@ -273,6 +278,9 @@ func stop(stream FSEventStreamRef, rlref CFRunLoopRef) {
 	C.FSEventStreamStop(stream)
 	C.FSEventStreamInvalidate(stream)
 	C.FSEventStreamRelease(stream)
-	C.CFRunLoopStop(rlref)
-	C.CFRelease(C.CFTypeRef(rlref))
+	// rlref now holds a dispatch queue, release it
+	if rlref != 0 {
+		queue := (C.dispatch_queue_t)(unsafe.Pointer(rlref))
+		C.DispatchQueueRelease(queue)
+	}
 }
